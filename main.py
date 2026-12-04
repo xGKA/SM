@@ -66,7 +66,7 @@ def fetch_friends_status() -> dict:
 
     html = resp.text
     soup = BeautifulSoup(html, "html.parser")
-    rows = soup.select(".friend_block_v2")
+    rows = soup.select(".friend_block_v2, .friend_block")
 
     total = 0
     online = []
@@ -122,32 +122,16 @@ def fetch_friends_status() -> dict:
         elif is_online:
             online.append(display_name)
 
-    # احتياط: قراءة بيانات الأصدقاء المضمّنة في سكربتات الصفحة إن لم توجد .friend_block_v2
-    if total == 0:
-        match = re.search(r"(?:g_rgFriends|rgFriends)\s*=\s*(\{.*?\});", html, re.S)
-        if match:
-            try:
-                friends_data = json.loads(match.group(1))
-                for sid, info in friends_data.items():
-                    if not isinstance(info, dict):
-                        continue
-                    total += 1
-                    name = (info.get("name") or info.get("personaname") or str(sid)).strip()
-                    game = (info.get("game_name") or info.get("lobbysteamid") or "").strip()
-                    persona_state = info.get("persona_state", info.get("online_state", 0))
-                    if game:
-                        in_game[str(sid)] = {"name": name, "game": game}
-                    elif persona_state in (1, 2, 3, 4, "online", True):
-                        online.append(name)
-            except Exception:
-                pass
-
     if total == 0:
         title_text = soup.title.string.strip() if soup.title and soup.title.string else "No Title"
-        print(f"[Steam Debug] 0 friend blocks found. Page title: {title_text} | HTTP {resp.status_code}")
+        steamid_hits = re.findall(r"7656119\d{10}", html)
+        unique_ids = list(dict.fromkeys(steamid_hits))[:8]
+        print(f"[Steam Debug] 0 friend blocks found. Page title: {title_text} | HTTP {resp.status_code} | HTML len: {len(html)}")
+        print(f"[Steam Debug] Sample SteamIDs in HTML ({len(set(steamid_hits))} unique): {unique_ids}")
 
     online = sorted(set(online), key=lambda x: x.lower())
     return {"total": total, "online": online, "in_game": in_game}
+
 
 
 def build_game_embed(
