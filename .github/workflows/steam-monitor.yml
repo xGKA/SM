@@ -25,6 +25,7 @@ jobs:
 
       - name: Run once
         env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RUN_ONCE: "1"
         run: python main.py
