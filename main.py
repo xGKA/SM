@@ -4,18 +4,15 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 import requests
+from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
-# SteamID64 الخاص بحسابك
-STEAM_ID = "76561199633006628"
+FRIENDS_URL = "https://steamcommunity.com/profiles/76561199633006628/friends"
 
-STEAM_API_KEY = os.environ.get("STEAM_API_KEY", "").strip()
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 RUN_ONCE = os.environ.get("RUN_ONCE", "").strip().lower() in ("1", "true", "yes")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))
 STATE_FILE = "state.json"
-
-FRIEND_LIST_URL = "https://api.steampowered.com/ISteamUser/GetFriendList/v0001/"
-PLAYER_SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/"
 
 
 def now_str() -> str:
@@ -50,77 +47,90 @@ def save_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def chunked(items: list[str], size: int = 100):
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
+def fetch_rendered_html(url: str) -> str:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+        )
+        page = context.new_page()
+        page.goto(url, wait_until="networkidle", timeout=45000)
+        try:
+            page.wait_for_selector(".friend_block_v2, .friend_block", timeout=15000)
+        except Exception:
+            page.wait_for_timeout(4000)
+        html = page.content()
+        browser.close()
+        return html
 
 
 def fetch_friends_status() -> dict:
-    if not STEAM_API_KEY:
-        raise RuntimeError("STEAM_API_KEY is missing in environment variables.")
+    html = fetch_rendered_html(FRIENDS_URL)
+    soup = BeautifulSoup(html, "html.parser")
+    rows = soup.select(".friend_block_v2, .friend_block")
 
-    resp = requests.get(
-        FRIEND_LIST_URL,
-        params={
-            "key": STEAM_API_KEY,
-            "steamid": STEAM_ID,
-            "relationship": "friend",
-        },
-        timeout=20,
-    )
-    if resp.status_code == 401:
-        raise RuntimeError("Invalid STEAM_API_KEY (401 Unauthorized).")
-    if resp.status_code == 403:
-        raise RuntimeError("Friends list is private or forbidden (403). Make sure Friends List is Public.")
-    if resp.status_code == 429:
-        print("[Steam Warning] Rate limited (429).")
-        return {"total": 0, "online": [], "in_game": {}}
-    resp.raise_for_status()
-
-    friends_payload = resp.json().get("friendslist", {}).get("friends", [])
-    friend_ids = [str(f.get("steamid")).strip() for f in friends_payload if f.get("steamid")]
-
-    if not friend_ids:
-        print("[Steam Info] Friend list is empty or private.")
-        return {"total": 0, "online": [], "in_game": {}}
-
-    players = []
-    for batch in chunked(friend_ids, 100):
-        s_resp = requests.get(
-            PLAYER_SUMMARIES_URL,
-            params={
-                "key": STEAM_API_KEY,
-                "steamids": ",".join(batch),
-            },
-            timeout=20,
-        )
-        if s_resp.status_code == 429:
-            print("[Steam Warning] Player summaries rate limited (429).")
-            break
-        s_resp.raise_for_status()
-        batch_players = s_resp.json().get("response", {}).get("players", [])
-        players.extend(batch_players)
-
-    total = len(friend_ids)
+    total = 0
     online = []
     in_game = {}
 
-    for p in players:
-        sid = str(p.get("steamid", "")).strip()
-        if not sid:
-            continue
-        name = (p.get("personaname") or sid).strip()
-        game_name = (p.get("gameextrainfo") or "").strip()
-        persona_state = int(p.get("personastate", 0) or 0)
+    for row in rows:
+        steam_id = (row.get("data-steamid") or "").strip()
+        name_el = row.select_one(".friend_block_content")
+        raw_name = ""
+        status_text = ""
 
-        if game_name:
-            in_game[sid] = {
-                "name": name,
-                "game": game_name,
+        if name_el:
+            lines = [line.strip() for line in name_el.get_text("\n").splitlines() if line.strip()]
+            raw_name = lines[0] if lines else ""
+            status_text = " ".join(lines[1:]).lower() if len(lines) > 1 else ""
+
+        friend_key = steam_id or raw_name
+        if not friend_key:
+            continue
+
+        total += 1
+        display_name = raw_name or steam_id
+        classes = [c.lower() for c in (row.get("class") or [])]
+        row_text = row.get_text(" ", strip=True).lower()
+
+        game_name_el = row.select_one(".friend_game_name")
+        game_name = game_name_el.get_text(" ", strip=True) if game_name_el else ""
+
+        is_in_game = (
+            "in-game" in classes
+            or "ingame" in classes
+            or bool(game_name)
+            or "in-game" in status_text
+            or "in game" in row_text
+        )
+
+        is_online = (
+            not is_in_game
+            and (
+                "online" in classes
+                or "online" in status_text
+                or "online" in row_text
+            )
+            and "offline" not in status_text
+            and "offline" not in classes
+        )
+
+        if is_in_game:
+            in_game[friend_key] = {
+                "name": display_name,
+                "game": game_name or "Unknown Game",
             }
-        elif persona_state != 0:
-            # personastate > 0 يعني Online / Busy / Away / Snooze / Looking to trade / play
-            online.append(name)
+        elif is_online:
+            online.append(display_name)
+
+    if total == 0:
+        title_text = soup.title.string.strip() if soup.title and soup.title.string else "No Title"
+        print(f"[Steam Debug] 0 friend blocks found after render. Title: {title_text} | HTML len: {len(html)}")
 
     online = sorted(set(online), key=lambda x: x.lower())
     return {"total": total, "online": online, "in_game": in_game}
@@ -282,13 +292,11 @@ def run_check() -> None:
 
     state_dirty = False
 
-    # 1) تحديث رسالة المتصلين (تعديل فقط، بدون إرسال رسالة تنبيه جديدة)
     if sync_online_message(state, online_list, in_game_map, total, ts):
         state_dirty = True
 
     new_active_games = {}
 
-    # 2) إرسال إشعارات الألعاب فقط لمن بدأ لعبة أو بدّل لعبة
     for friend_key, info in in_game_map.items():
         name = info["name"]
         game = info["game"]
@@ -336,7 +344,6 @@ def run_check() -> None:
         else:
             new_active_games[friend_key] = prev_entry
 
-    # 3) إرسال إشعار إغلاق اللعبة لمن خرج من اللعبة
     for friend_key, prev_entry in prev_games.items():
         if friend_key not in in_game_map:
             payload = build_game_embed(
