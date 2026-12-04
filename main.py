@@ -1,331 +1,352 @@
-import os
 import json
+import os
 import time
-import re
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime, timezone
 
-# ================= Core Settings =================
-FRIENDS_PAGE_URL = os.getenv(
-    "FRIENDS_PAGE_URL",
-    "https://steamcommunity.com/profiles/76561199671450650/friends"
-)
+# ضع رابط صفحة الأصدقاء العامة في Steam هنا
+FRIENDS_URL = "https://steamcommunity.com/profiles/76561199633006628/friends"
 
-# Read webhook securely from environment variable / GitHub / Fly secrets
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-
-# State file used to persist active sessions across runs (e.g., GitHub Actions)
-STATE_FILE = os.getenv("STATE_FILE", "state.json")
-
-# Run a single check and exit when RUN_ONCE is enabled ("1", "true", "yes")
-RUN_ONCE = os.getenv("RUN_ONCE", "").strip().lower() in ("1", "true", "yes")
-
-# Check interval in seconds (used when not running in RUN_ONCE mode)
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
-
-# Show online & in-game lists inside Discord embeds as well
-SHOW_STATUS_LISTS_IN_DISCORD = True
-
-# Embed Colors (Decimal)
-COLOR_GREEN = 3066993     # Game Started
-COLOR_RED = 15158332      # Game Closed
-COLOR_AMBER = 15105570    # Switched Game
-# =================================================
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+RUN_ONCE = os.environ.get("RUN_ONCE", "").strip().lower() in ("1", "true", "yes")
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))
+STATE_FILE = "state.json"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept-Language": "en-US,en;q=0.9"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
-def load_active_sessions(state_path):
-    if not os.path.exists(state_path):
-        return {}
+def now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d | %I:%M:%S %p UTC")
+
+
+def load_state() -> dict:
+    default_state = {
+        "active_games": {},
+        "online_users": [],
+        "online_in_game_names": [],
+        "online_message_id": None,
+    }
+    if not os.path.exists(STATE_FILE):
+        return default_state
     try:
-        with open(state_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        sessions = {}
-        for key, item in raw.items():
-            start_str = item.get("start_time")
-            try:
-                start_dt = datetime.fromisoformat(start_str) if start_str else datetime.now()
-            except ValueError:
-                start_dt = datetime.now()
-            sessions[key] = {
-                "name": item.get("name", key),
-                "game": item.get("game", "Unknown Game"),
-                "url": item.get("url", ""),
-                "start_time": start_dt
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return default_state
+        data.setdefault("active_games", {})
+        data.setdefault("online_users", [])
+        data.setdefault("online_in_game_names", [])
+        data.setdefault("online_message_id", None)
+        return data
+    except Exception:
+        return default_state
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def fetch_friends_status() -> dict:
+    resp = requests.get(FRIENDS_URL, headers=HEADERS, timeout=20)
+    if resp.status_code == 429:
+        print("[Steam Warning] Rate limited (429).")
+        return {"total": 0, "online": [], "in_game": {}}
+    resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    rows = soup.select(".friend_block_v2")
+
+    total = 0
+    online = []
+    in_game = {}
+
+    for row in rows:
+        steam_id = (row.get("data-steamid") or "").strip()
+        name_el = row.select_one(".friend_block_content")
+        raw_name = ""
+        if name_el:
+            lines = [line.strip() for line in name_el.get_text("\n").splitlines() if line.strip()]
+            raw_name = lines[0] if lines else ""
+
+        friend_key = steam_id or raw_name
+        if not friend_key:
+            continue
+
+        total += 1
+        display_name = raw_name or steam_id
+        classes = row.get("class", [])
+
+        game_name_el = row.select_one(".friend_game_name")
+        game_name = game_name_el.get_text(" ", strip=True) if game_name_el else ""
+
+        if "in-game" in classes or game_name:
+            in_game[friend_key] = {
+                "name": display_name,
+                "game": game_name or "Unknown Game",
             }
-        return sessions
-    except Exception as e:
-        print(f"[State Warning] Failed to load {state_path}: {e}")
-        return {}
+        elif "online" in classes:
+            online.append(display_name)
+
+    online = sorted(set(online), key=lambda x: x.lower())
+    return {"total": total, "online": online, "in_game": in_game}
 
 
-def save_active_sessions(state_path, sessions):
-    serializable = {}
-    for key, item in sessions.items():
-        start_dt = item["start_time"]
-        serializable[key] = {
-            "name": item["name"],
-            "game": item["game"],
-            "url": item["url"],
-            "start_time": start_dt.isoformat() if isinstance(start_dt, datetime) else str(start_dt)
-        }
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(serializable, f, ensure_ascii=False, indent=2)
+def build_game_embed(
+    title: str,
+    color: int,
+    account: str,
+    game: str,
+    timestamp_label: str,
+    timestamp_val: str,
+    online_list: list[str],
+    in_game_map: dict,
+) -> dict:
+    online_preview = ", ".join(f"`{u}`" for u in online_list[:12])
+    if len(online_list) > 12:
+        online_preview += f" +{len(online_list) - 12} more"
+    if not online_preview:
+        online_preview = "—"
 
+    in_game_lines = [
+        f"`{info['name']}` (*{info['game']}*)"
+        for info in in_game_map.values()
+    ]
+    in_game_preview = "\n".join(in_game_lines[:10]) if in_game_lines else "—"
 
-def send_discord_embed(title, fields, color):
-    if not DISCORD_WEBHOOK_URL:
-        print("[Discord Warning] DISCORD_WEBHOOK_URL is not set.")
-        return
-
-    payload = {
+    return {
+        "username": "steam-logs",
         "embeds": [
             {
                 "title": title,
                 "color": color,
-                "fields": fields,
+                "fields": [
+                    {"name": "Account", "value": f"`{account}`", "inline": True},
+                    {"name": "Game", "value": f"`{game}`", "inline": True},
+                    {"name": timestamp_label, "value": timestamp_val, "inline": False},
+                    {"name": f"Online ({len(online_list)})", "value": online_preview, "inline": False},
+                    {"name": f"In-Game ({len(in_game_map)})", "value": in_game_preview, "inline": False},
+                ],
+                "footer": {"text": "Steam Friends Activity Monitor"},
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "footer": {"text": "Steam Friends Activity Monitor"}
             }
-        ]
+        ],
     }
+
+
+def build_online_roster_embed(online_list: list[str], in_game_map: dict, total: int, updated_at: str) -> dict:
+    if online_list:
+        roster_text = "\n".join(f"🔹 `{name}`" for name in online_list)
+    else:
+        roster_text = "*No friends currently idle online.*"
+
+    playing_text = (
+        ", ".join(f"`{info['name']}`" for info in in_game_map.values())
+        if in_game_map
+        else "None"
+    )
+
+    return {
+        "username": "steam-logs",
+        "embeds": [
+            {
+                "author": {"name": "LIVE PRESENCE SNAPSHOT"},
+                "title": f"📡 Online Now ({len(online_list)}/{total})",
+                "description": roster_text,
+                "color": 0x38BDF8,
+                "fields": [
+                    {"name": "Currently In-Game", "value": playing_text, "inline": False},
+                    {"name": "Last Sync", "value": f"`{updated_at}`", "inline": False},
+                ],
+                "footer": {"text": "Auto-edited every 5m • No alert spam"},
+            }
+        ],
+    }
+
+
+def post_new_webhook(payload: dict) -> dict | None:
+    if not WEBHOOK_URL:
+        print("[Info] DISCORD_WEBHOOK_URL is not set; skipping Discord POST.")
+        return None
+    sep = "&" if "?" in urlparse(WEBHOOK_URL).query else "?"
+    url = f"{WEBHOOK_URL}{sep}wait=true"
+    resp = requests.post(url, json=payload, timeout=15)
+    resp.raise_for_status()
     try:
-        res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=15)
-        if res.status_code not in (200, 204):
-            print(f"[Discord Warning] Status code: {res.status_code}")
-    except Exception as e:
-        print(f"[Discord Error] {e}")
+        return resp.json()
+    except Exception:
+        return None
 
 
-def format_duration(seconds):
-    seconds = max(0, int(seconds))
-    hours, remainder = divmod(seconds, 3600)
-    minutes, secs = divmod(remainder, 60)
-    parts = []
-    if hours > 0:
-        parts.append(f"{hours}h")
-    if minutes > 0:
-        parts.append(f"{minutes}m")
-    if secs > 0 or not parts:
-        parts.append(f"{secs}s")
-    return " ".join(parts)
+def edit_webhook_message(message_id: str, payload: dict) -> bool:
+    if not WEBHOOK_URL or not message_id:
+        return False
+    base_url = WEBHOOK_URL.split("?")[0].rstrip("/")
+    edit_url = f"{base_url}/messages/{message_id}"
+    body = {
+        "embeds": payload.get("embeds", []),
+        "components": [],
+    }
+    resp = requests.patch(edit_url, json=body, timeout=15)
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return True
 
 
-def fetch_friends_status():
-    """
-    Scrapes the public Steam friends page and returns:
-    - ingame: dict of friends currently in-game
-    - total_blocks: total friend cards found
-    - online_friends: list of dicts for friends currently online (including in-game / away / snooze, excluding offline)
-    """
-    ingame = {}
-    online_friends = []
-    total_blocks = 0
+def sync_online_message(state: dict, online_list: list[str], in_game_map: dict, total: int, ts: str) -> bool:
+    prev_online = state.get("online_users", [])
+    prev_in_game_names = state.get("online_in_game_names", [])
+    curr_in_game_names = sorted(
+        {f"{info['name']} ({info['game']})" for info in in_game_map.values()},
+        key=lambda x: x.lower(),
+    )
+    msg_id = state.get("online_message_id")
+    changed = (prev_online != online_list) or (prev_in_game_names != curr_in_game_names)
 
-    try:
-        res = requests.get(FRIENDS_PAGE_URL, headers=HEADERS, timeout=15)
-        if res.status_code != 200:
-            print(f"[Steam Warning] HTTP status code: {res.status_code}")
-            return ingame, total_blocks, online_friends
+    if not changed and msg_id:
+        return False
 
-        soup = BeautifulSoup(res.text, "html.parser")
-        friend_blocks = soup.select(".friend_block_v2")
-        total_blocks = len(friend_blocks)
+    payload = build_online_roster_embed(online_list, in_game_map, total, ts)
 
-        for block in friend_blocks:
-            classes = [c.lower() for c in block.get("class", [])]
-            is_ingame = "in-game" in classes
-            is_offline = "offline" in classes
-            is_online = is_ingame or ("online" in classes) or (not is_offline and any(c in classes for c in ("away", "snooze")))
+    if msg_id:
+        edited = edit_webhook_message(msg_id, payload)
+        if edited:
+            state["online_users"] = online_list
+            state["online_in_game_names"] = curr_in_game_names
+            print(f"[Discord] Edited online roster message ({msg_id}).")
+            return True
 
-            name_el = block.select_one(".friend_block_content")
-            if not name_el:
-                continue
+    created = post_new_webhook(payload)
+    if created and created.get("id"):
+        state["online_message_id"] = str(created["id"])
+        state["online_users"] = online_list
+        state["online_in_game_names"] = curr_in_game_names
+        print(f"[Discord] Created new online roster message ({state['online_message_id']}).")
+        return True
 
-            raw_lines = [line.strip() for line in name_el.get_text("\n").splitlines() if line.strip()]
-            if not raw_lines:
-                continue
-
-            friend_name = raw_lines[0]
-            status_text = " ".join(raw_lines[1:]) if len(raw_lines) > 1 else ""
-
-            game_el = block.select_one(".friend_game_block, .friend_last_online_text")
-            game_detail = game_el.get_text(" ", strip=True) if game_el else status_text
-
-            steam_id_attr = block.get("data-steamid")
-            profile_link = block.select_one("a.friend_block_overlay")
-            profile_url = profile_link.get("href", "") if profile_link else ""
-            friend_key = steam_id_attr or profile_url or friend_name
-
-            if is_ingame or ("in-game" in status_text.lower()):
-                is_online = True
-                clean_game = re.sub(r"\s+", " ", game_detail).strip()
-                clean_game = re.sub(r"^In-Game\s*[-:]?\s*", "", clean_game, flags=re.IGNORECASE).strip()
-                if not clean_game:
-                    clean_game = "Unknown Game (In-Game)"
-
-                ingame[friend_key] = {
-                    "name": friend_name,
-                    "game": clean_game,
-                    "url": profile_url
-                }
-                online_friends.append({"name": friend_name, "detail": clean_game, "in_game": True})
-
-            elif is_online:
-                clean_status = re.sub(r"\s+", " ", game_detail).strip() or "Online"
-                online_friends.append({"name": friend_name, "detail": clean_status, "in_game": False})
-
-        online_only_names = [f["name"] for f in online_friends if not f["in_game"]]
-        ingame_lines = [f"{info['name']} ({info['game']})" for info in ingame.values()]
-
-        print("-" * 50)
-        print(f"[Status] Total: {total_blocks} | Online: {len(online_friends)} | In-game: {len(ingame)}")
-        print("  Online  :", ", ".join(online_only_names) if online_only_names else "")
-        print("  In-game :", ", ".join(ingame_lines) if ingame_lines else "")
-
-    except Exception as e:
-        print(f"[Scraper Error] {e}")
-
-    return ingame, total_blocks, online_friends
+    return False
 
 
-def append_status_fields(fields, online_friends, ingame_friends):
-    if SHOW_STATUS_LISTS_IN_DISCORD:
-        online_only_names = [f"`{f['name']}`" for f in online_friends if not f["in_game"]]
-        ingame_items = [f"`{info['name']}` (*{info['game']}*)" for info in ingame_friends.values()]
+def run_check() -> None:
+    state = load_state()
+    prev_games = state.get("active_games", {})
+    status = fetch_friends_status()
 
-        online_val = ", ".join(online_only_names) if online_only_names else "\u200b"
-        ingame_val = "\n".join(ingame_items) if ingame_items else "\u200b"
+    total = status["total"]
+    online_list = status["online"]
+    in_game_map = status["in_game"]
+    ts = now_str()
 
-        if len(online_val) > 1024:
-            online_val = online_val[:1020] + "..."
-        if len(ingame_val) > 1024:
-            ingame_val = ingame_val[:1020] + "..."
+    online_str = ", ".join(online_list) if online_list else ""
+    in_game_str = ", ".join(f"{v['name']} ({v['game']})" for v in in_game_map.values())
 
-        fields.append({"name": f"Online ({len(online_only_names)})", "value": online_val, "inline": False})
-        fields.append({"name": f"In-Game ({len(ingame_items)})", "value": ingame_val, "inline": False})
-    return fields
+    print("-" * 55)
+    print(f"[Status] Total: {total} | Online: {len(online_list)} | In-game: {len(in_game_map)}")
+    print(f"  Online  : {online_str}")
+    print(f"  In-game : {in_game_str}")
 
+    state_dirty = False
 
-def run_check(active_sessions):
-    ingame_friends, _, online_friends = fetch_friends_status()
-    current_keys = set(ingame_friends.keys())
-    changed = False
+    # 1) تحديث رسالة المتصلين (تعديل فقط، بدون إرسال رسالة تنبيه جديدة)
+    if sync_online_message(state, online_list, in_game_map, total, ts):
+        state_dirty = True
 
-    # 1. Check newly started games or game switches
-    for key, info in ingame_friends.items():
+    new_active_games = {}
+
+    # 2) إرسال إشعارات الألعاب فقط لمن بدأ لعبة أو بدّل لعبة
+    for friend_key, info in in_game_map.items():
         name = info["name"]
-        game_name = info["game"]
-        profile_url = info["url"]
-        account_display = f"[{name}]({profile_url})" if profile_url else name
+        game = info["game"]
+        prev_entry = prev_games.get(friend_key)
 
-        if key not in active_sessions:
-            now = datetime.now()
-            active_sessions[key] = {
+        if not prev_entry:
+            started_at = ts
+            new_active_games[friend_key] = {
                 "name": name,
-                "game": game_name,
-                "url": profile_url,
-                "start_time": now
+                "game": game,
+                "started_at": started_at,
             }
-            changed = True
-            time_str = now.strftime("%Y-%m-%d | %I:%M:%S %p")
-            fields = [
-                {"name": "Account", "value": account_display, "inline": True},
-                {"name": "Game", "value": f"`{game_name}`", "inline": True},
-                {"name": "Started At", "value": time_str, "inline": False}
-            ]
-            send_discord_embed(
-                "🟢 Game Started",
-                append_status_fields(fields, online_friends, ingame_friends),
-                COLOR_GREEN
+            payload = build_game_embed(
+                title="🟢 Game Started",
+                color=0x57F287,
+                account=name,
+                game=game,
+                timestamp_label="Started At",
+                timestamp_val=started_at,
+                online_list=online_list,
+                in_game_map=in_game_map,
             )
-            print(f"[+] {name} launched {game_name} at {time_str}")
+            post_new_webhook(payload)
+            state_dirty = True
 
-        elif active_sessions[key]["game"] != game_name:
-            old = active_sessions[key]
-            now = datetime.now()
-            duration = format_duration((now - old["start_time"]).total_seconds())
-            time_str = now.strftime("%Y-%m-%d | %I:%M:%S %p")
-            old_display = f"[{old['name']}]({old['url']})" if old["url"] else old["name"]
-
-            end_fields = [
-                {"name": "Account", "value": old_display, "inline": True},
-                {"name": "Previous Game", "value": f"`{old['game']}`", "inline": True},
-                {"name": "Approx. Duration", "value": f"`{duration}`", "inline": True},
-                {"name": "Switched At", "value": time_str, "inline": False}
-            ]
-            send_discord_embed(
-                "🟠 Game Closed (Switched)",
-                append_status_fields(end_fields, online_friends, ingame_friends),
-                COLOR_AMBER
-            )
-
-            active_sessions[key] = {
+        elif prev_entry.get("game") != game:
+            started_at = ts
+            new_active_games[friend_key] = {
                 "name": name,
-                "game": game_name,
-                "url": profile_url,
-                "start_time": now
+                "game": game,
+                "started_at": started_at,
             }
-            changed = True
-            start_fields = [
-                {"name": "Account", "value": account_display, "inline": True},
-                {"name": "New Game", "value": f"`{game_name}`", "inline": True},
-                {"name": "Started At", "value": time_str, "inline": False}
-            ]
-            send_discord_embed(
-                "🟢 Game Started",
-                append_status_fields(start_fields, online_friends, ingame_friends),
-                COLOR_GREEN
+            payload = build_game_embed(
+                title="🔄 Game Switched",
+                color=0xFEE75C,
+                account=name,
+                game=game,
+                timestamp_label="Switched At",
+                timestamp_val=started_at,
+                online_list=online_list,
+                in_game_map=in_game_map,
             )
-            print(f"[~] {name} switched from {old['game']} ({duration}) to {game_name}")
+            post_new_webhook(payload)
+            state_dirty = True
+        else:
+            new_active_games[friend_key] = prev_entry
 
-    # 2. Check closed games
-    stopped_keys = set(active_sessions.keys()) - current_keys
-    for key in stopped_keys:
-        session = active_sessions.pop(key)
-        changed = True
-        now = datetime.now()
-        duration = format_duration((now - session["start_time"]).total_seconds())
-        time_str = now.strftime("%Y-%m-%d | %I:%M:%S %p")
-        account_display = f"[{session['name']}]({session['url']})" if session["url"] else session["name"]
+    # 3) إرسال إشعار إغلاق اللعبة لمن خرج من اللعبة
+    for friend_key, prev_entry in prev_games.items():
+        if friend_key not in in_game_map:
+            payload = build_game_embed(
+                title="🔴 Game Closed",
+                color=0xED4245,
+                account=prev_entry.get("name", friend_key),
+                game=prev_entry.get("game", "Unknown Game"),
+                timestamp_label="Closed At",
+                timestamp_val=ts,
+                online_list=online_list,
+                in_game_map=in_game_map,
+            )
+            post_new_webhook(payload)
+            state_dirty = True
 
-        fields = [
-            {"name": "Account", "value": account_display, "inline": True},
-            {"name": "Game", "value": f"`{session['game']}`", "inline": True},
-            {"name": "Approx. Duration", "value": f"`{duration}`", "inline": True},
-            {"name": "Closed At", "value": time_str, "inline": False}
-        ]
-        send_discord_embed(
-            "🔴 Game Closed",
-            append_status_fields(fields, online_friends, ingame_friends),
-            COLOR_RED
-        )
-        print(f"[-] {session['name']} closed {session['game']} | Duration: {duration}")
+    if new_active_games != prev_games:
+        state["active_games"] = new_active_games
+        state_dirty = True
 
-    if changed:
-        save_active_sessions(STATE_FILE, active_sessions)
+    if state_dirty or not os.path.exists(STATE_FILE):
+        save_state(state)
+        print("[State] state.json updated.")
 
 
-def main():
-    if not DISCORD_WEBHOOK_URL:
-        print("[ERROR] DISCORD_WEBHOOK_URL is missing! Set it in your environment or secrets.")
-        return
-
-    active_sessions = load_active_sessions(STATE_FILE)
-
+def main() -> None:
     if RUN_ONCE:
-        run_check(active_sessions)
+        run_check()
         return
 
-    print(f"Started monitoring all Steam friends (every {CHECK_INTERVAL}s)...")
     while True:
-        run_check(active_sessions)
-        time.sleep(CHECK_INTERVAL)
+        try:
+            run_check()
+        except Exception as e:
+            print(f"[ERROR] {e}")
+        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
