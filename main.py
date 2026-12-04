@@ -74,9 +74,12 @@ def fetch_friends_status() -> dict:
         steam_id = (row.get("data-steamid") or "").strip()
         name_el = row.select_one(".friend_block_content")
         raw_name = ""
+        status_text = ""
+
         if name_el:
             lines = [line.strip() for line in name_el.get_text("\n").splitlines() if line.strip()]
             raw_name = lines[0] if lines else ""
+            status_text = " ".join(lines[1:]).lower() if len(lines) > 1 else ""
 
         friend_key = steam_id or raw_name
         if not friend_key:
@@ -84,21 +87,46 @@ def fetch_friends_status() -> dict:
 
         total += 1
         display_name = raw_name or steam_id
-        classes = row.get("class", [])
+        classes = [c.lower() for c in (row.get("class") or [])]
+        row_text = row.get_text(" ", strip=True).lower()
 
         game_name_el = row.select_one(".friend_game_name")
         game_name = game_name_el.get_text(" ", strip=True) if game_name_el else ""
 
-        if "in-game" in classes or game_name:
+        is_in_game = (
+            "in-game" in classes
+            or "ingame" in classes
+            or bool(game_name)
+            or "in-game" in status_text
+            or "in game" in row_text
+        )
+
+        is_online = (
+            not is_in_game
+            and (
+                "online" in classes
+                or "online" in status_text
+                or "online" in row_text
+            )
+            and "offline" not in status_text
+            and "offline" not in classes
+        )
+
+        if is_in_game:
             in_game[friend_key] = {
                 "name": display_name,
                 "game": game_name or "Unknown Game",
             }
-        elif "online" in classes:
+        elif is_online:
             online.append(display_name)
+
+    if total == 0:
+        title_text = soup.title.string.strip() if soup.title and soup.title.string else "No Title"
+        print(f"[Steam Debug] 0 friend blocks found. Page title: {title_text} | HTTP {resp.status_code}")
 
     online = sorted(set(online), key=lambda x: x.lower())
     return {"total": total, "online": online, "in_game": in_game}
+
 
 
 def build_game_embed(
